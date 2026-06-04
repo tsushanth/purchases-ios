@@ -39,8 +39,9 @@ internal extension RewardVerification {
 
     /// Bounded polling loop. Retries `pending`/`unknown` statuses and transient `ErrorCode`
     /// throws within an attempt budget; everything else (terminal `ErrorCode`, sleeper failure,
-    /// any unrecognised throw) collapses to `.failed`. Honors `Task.isCancelled` between
-    /// attempts and exits early without further polling.
+    /// any unrecognised throw) collapses to `.failed`. Honors `Task.isCancelled` between attempts
+    /// and after each attempt completes, mapping cancellation to `.failed(.cancelled)` and exiting
+    /// early without further polling.
     struct Poller: Sendable {
 
         static let defaultMaxAttempts = 10
@@ -96,6 +97,14 @@ internal extension RewardVerification {
 
                 switch await self.pollOnce(clientTransactionID: clientTransactionID) {
                 case .finished(let outcome):
+                    // A cancellation that lands while the status request is in flight won't surface
+                    // as a `CancellationError` if that request resolves successfully. Re-check before
+                    // treating the attempt as terminal so a late cancellation maps to
+                    // `.failed(.cancelled)` rather than delivering a stale success.
+                    if Task.isCancelled {
+                        Logger.warn(AdsStrings.poll_cancelled(transactionID: clientTransactionID))
+                        return .failed(.cancelled)
+                    }
                     return outcome
                 case .retry(let disposition):
                     lastDisposition = disposition

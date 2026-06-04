@@ -389,6 +389,31 @@ final class RewardVerificationPollerTests: TestCase {
         XCTAssertTrue(sleeper.delays.isEmpty)
     }
 
+    func testCancellationWhileStatusRequestSucceedsCollapsesToCancelled() async {
+        // The status request resolves to `.verified` *after* the task is cancelled (no
+        // `CancellationError` thrown). The poller must re-observe cancellation and surface
+        // `.failed(.cancelled)` instead of delivering the stale success.
+        let started = Atomic<Bool>(false)
+        let statusPoller = CancelThenSucceedStatusPoller(started: started, successStatus: .verified(.noReward))
+        let sleeper = RecordingSleeper()
+        let sut = makePoller(statusPoller: statusPoller, sleeper: sleeper)
+
+        let task = Task<RewardVerification.Outcome, Never> {
+            await sut.run(clientTransactionID: "tx-1")
+        }
+        // Cancel only once the poll is in flight, so cancellation interrupts a started request.
+        while !started.value {
+            await Task.yield()
+        }
+        task.cancel()
+        let outcome = await task.value
+
+        guard case .failed(.cancelled) = outcome else {
+            return XCTFail("Expected .failed(.cancelled) for success-after-cancel, got \(outcome)")
+        }
+        XCTAssertEqual(statusPoller.callCount, 1, "The in-flight attempt must not be retried")
+    }
+
     func testSleeperFailureIsSwallowedAndLoopContinuesToNextAttempt() async {
         let statusPoller = StubStatusPoller(statuses: [.pending, .verified(.noReward)])
         let sleeper = ThrowingSleeper(error: PollerSentinelError())
